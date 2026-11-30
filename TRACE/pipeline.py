@@ -183,6 +183,93 @@ _WIPE_NEVER_DELETE_SUFFIXES = (".csv", ".csv.append_source", ".log", ".yaml")
 _WIPE_NEVER_DELETE_NAMES = ("_run_state.json",)
 
 
+def _stage_csv_append_source(
+    csv_path: Path,
+    *,
+    merging_slice: bool,
+    append_from_csv: Optional[Path],
+    csv_filename_override: Optional[str],
+) -> Optional[Path]:
+    """Move an existing CSV aside so its rows can be folded into this run's CSV.
+
+    Returns the ``.csv.append_source`` path the old rows now live at, or None
+    when there is nothing to fold in. ``_finish_csv_append`` merges it back.
+
+    In-place merge (the existing ``csv_path`` is moved aside): a resume slice
+    (``merging_slice``), or ``append_from_csv`` naming ``csv_path`` itself — the
+    rerun-failed "Append to existing CSV" branch. The latter must not depend on
+    the skip set: a rerun whose skip set happens to be empty would otherwise
+    overwrite the CSV it was asked to append to.
+
+    Cross-file append: ``append_from_csv`` names a different file (a prior
+    run's CSV picked at output-folder selection); it is moved into this run's
+    append-source slot.
+    """
+    if csv_filename_override:
+        return None
+    staged = csv_path.with_suffix(".csv.append_source")
+    same_file = append_from_csv is not None and append_from_csv.resolve() == csv_path.resolve()
+    if (merging_slice or same_file) and csv_path.is_file():
+        source = csv_path
+    elif append_from_csv is not None and not same_file and append_from_csv.is_file():
+        source = append_from_csv
+    else:
+        return None
+    try:
+        source.replace(staged)
+    except OSError as exc:
+        logger.warning("CSV append: cannot move %s to %s: %s", source, staged, exc)
+        return None
+    return staged
+
+
+def _finish_csv_append(csv_path: Path, csv_append_source: Optional[Path]) -> None:
+    """Fold the rows staged by ``_stage_csv_append_source`` back into ``csv_path``.
+
+    DATA-LOSS GUARD (v0.2.25 fix, bug report #36): the staged file is only
+    deleted AFTER a successful merge. ``merge_resume_csv`` swallows its own
+    exceptions and returns 0, so deleting unconditionally destroyed every
+    un-re-processed row whenever the read failed.
+
+    If this run wrote no CSV at all (every image failed again), the staged file
+    is moved back to ``csv_path`` so the prior rows stay where the user expects
+    them instead of hiding under a ``.append_source`` name.
+    """
+    if csv_append_source is None or not csv_append_source.is_file():
+        return
+    from TRACE.run_state import count_csv_rows, merge_resume_csv
+
+    if not csv_path.is_file():
+        try:
+            csv_append_source.replace(csv_path)
+            logger.info("CSV append: this run produced no rows; kept the existing rows in %s", csv_path)
+        except OSError as exc:
+            logger.warning("CSV append: cannot restore %s to %s: %s", csv_append_source, csv_path, exc)
+        return
+
+    source_had_rows = count_csv_rows(csv_append_source) > 0
+    try:
+        appended = merge_resume_csv(csv_path, csv_append_source)
+    except Exception:
+        appended = 0
+        logger.exception("CSV resume: merge raised")
+    if appended:
+        logger.info("CSV resume: folded %d row(s) from prior slice into %s", appended, csv_path)
+        csv_append_source.unlink(missing_ok=True)
+    elif source_had_rows:
+        logger.warning(
+            "CSV resume: merge appended 0 rows despite the prior-slice CSV having data "
+            "(this can happen if every specimen in the prior CSV was also re-processed "
+            "this slice, OR if the merger silently dropped rows for a reason logged by "
+            "TRACE.run_state above). PRESERVING %s so no prior data is lost — you can "
+            "inspect it directly, or rename it back to .csv to recover.",
+            csv_append_source,
+        )
+    else:
+        # Empty source (header-only or missing) — safe to delete.
+        csv_append_source.unlink(missing_ok=True)
+
+
 def _wipe_preproc_dir(preproc_dir: Path, output_dir: Optional[Path] = None) -> None:
     """Delete every direct child of `preproc_dir` (files + subfolders).
 
@@ -1939,31 +2026,18 @@ def _run(
         #      rows into an existing measurements CSV from a prior run.
         #      Source CSV lives at a DIFFERENT path (the previous run's
         #      filename); move it TO the current csv_path's append_source
-        #      sibling so the merge picks it up. Ignored when it points
-        #      at the same file as csv_path (defensive no-op).
+        #      sibling so the merge picks it up. When it points at
+        #      csv_path itself (rerun-failed "Append to existing CSV"),
+        #      it is an in-place merge handled like A.
         #
         # csv_filename_override deliberately skips both — it's writing a
         # new standalone CSV by name, so there's nothing to fold in.
-        csv_append_source: Optional[Path] = None
-        if not csv_filename_override:
-            if skip_image_basenames and csv_path.is_file():
-                csv_append_source = csv_path.with_suffix(".csv.append_source")
-                try:
-                    csv_path.replace(csv_append_source)
-                except OSError as exc:
-                    logger.warning("CSV resume: cannot move %s aside: %s", csv_path, exc)
-                    csv_append_source = None
-            elif (
-                append_from_csv is not None
-                and append_from_csv.is_file()
-                and append_from_csv.resolve() != csv_path.resolve()
-            ):
-                csv_append_source = csv_path.with_suffix(".csv.append_source")
-                try:
-                    append_from_csv.replace(csv_append_source)
-                except OSError as exc:
-                    logger.warning("CSV append: cannot move %s to %s: %s", append_from_csv, csv_append_source, exc)
-                    csv_append_source = None
+        csv_append_source = _stage_csv_append_source(
+            csv_path,
+            merging_slice=bool(skip_image_basenames),
+            append_from_csv=append_from_csv,
+            csv_filename_override=csv_filename_override,
+        )
         # Both CSV writers below read the landmark GeoJSONs lazily, here, long
         # after Stage 2 recorded their paths — and both degrade silently when a
         # path no longer resolves (blank cells + a per-pair "missing landmark(s)"
@@ -2036,29 +2110,6 @@ def _run(
         # failure (e.g. Windows-cp1252 CSV vs UTF-8 reader — the reported
         # 0xba/º-in-"29ºC" case), the source got deleted with the merge
         # having done nothing, destroying every un-re-processed row.
-        if csv_append_source is not None and csv_append_source.is_file():
-            from TRACE.run_state import count_csv_rows, merge_resume_csv
-
-            source_had_rows = count_csv_rows(csv_append_source) > 0
-            try:
-                appended = merge_resume_csv(csv_path, csv_append_source)
-            except Exception:
-                appended = 0
-                logger.exception("CSV resume: merge raised")
-            if appended:
-                logger.info("CSV resume: folded %d row(s) from prior slice into %s", appended, csv_path)
-                csv_append_source.unlink(missing_ok=True)
-            elif source_had_rows:
-                logger.warning(
-                    "CSV resume: merge appended 0 rows despite the prior-slice CSV having data "
-                    "(this can happen if every specimen in the prior CSV was also re-processed "
-                    "this slice, OR if the merger silently dropped rows for a reason logged by "
-                    "TRACE.run_state above). PRESERVING %s so no prior data is lost — you can "
-                    "inspect it directly, or rename it back to .csv to recover.",
-                    csv_append_source,
-                )
-            else:
-                # Empty source (header-only or missing) — safe to delete.
-                csv_append_source.unlink(missing_ok=True)
+        _finish_csv_append(csv_path, csv_append_source)
 
     return results

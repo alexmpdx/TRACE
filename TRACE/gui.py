@@ -888,6 +888,16 @@ class TraceWindow(QMainWindow):
         self._pending_csv_filename_override: Optional[str] = None
         self._pending_rerun_skip_set: Optional[set[str]] = None
         self._pending_skip_workers_warning: bool = False
+        # Rerun-failed "Append to existing CSV": the name of the CSV the
+        # rerun must merge into. A rerun is a fresh run with its own
+        # run_<stamp> folder, so without this it would write a brand-new
+        # measurements_run_<stamp>.csv holding only the rerun's rows.
+        self._pending_rerun_append_csv_name: Optional[str] = None
+        # Name of the measurements CSV the most recent run in this session
+        # wrote (never a rerun's "Write to new CSV" file) — what a rerun's
+        # "Append" targets. None after a restart; _rerun_append_target then
+        # finds the file from the restored run folder's name.
+        self._last_run_csv_name: Optional[str] = None
         # Set by _start_rerun_failed(disable_gates=True). _run_pipeline
         # splices these into the worker kwargs ONLY for this one launch
         # without mutating self.config or self._gate_override — those are
@@ -2846,6 +2856,7 @@ class TraceWindow(QMainWindow):
         self._last_run_failed_set.clear()
         self._pending_rerun_skip_set = None
         self._pending_csv_filename_override = None
+        self._pending_rerun_append_csv_name = None
         self._pending_skip_workers_warning = False
         self._pending_gate_override = None
         self._pending_disable_garbage_filters = False
@@ -3503,6 +3514,9 @@ class TraceWindow(QMainWindow):
         # sees the persisted state.
         self._manifest = manifest
         self._run_folder = run_folder
+        # The CSV name remembered from an earlier run this session belongs
+        # to a different run; _rerun_append_target falls back to run_folder.
+        self._last_run_csv_name = None
 
         # _refresh_image_list reads self.input_edit.text() so it picks
         # up the path we just set. Side effect: rebuilds _image_paths,
@@ -3848,6 +3862,18 @@ class TraceWindow(QMainWindow):
         csv_choice = self._prompt_csv_branch()
         if csv_choice is None:
             return  # user cancelled
+        append_csv_name: Optional[str] = None
+        if csv_choice == "":
+            append_target = self._rerun_append_target()
+            if append_target is None:
+                QMessageBox.warning(
+                    self,
+                    "Nothing to append to",
+                    "TRACE couldn't find the previous run's measurements CSV in the output "
+                    "folder, so the rerun's rows will be written to a new CSV instead.",
+                )
+            else:
+                append_csv_name = append_target.name
 
         # IMPORTANT: do NOT mutate self.config or self._gate_override here.
         # _run_pipeline calls _save_settings() right after launch, which
@@ -3864,6 +3890,7 @@ class TraceWindow(QMainWindow):
         # Stash the override-CSV filename on self so _run_pipeline can read
         # it; cleared back to None at the start of every _run_pipeline call.
         self._pending_csv_filename_override = csv_choice or None
+        self._pending_rerun_append_csv_name = append_csv_name
         # Override the skip set for this single launch — _run_pipeline's
         # normal computation rebuilds from _resume_skip_set + _user_skip_set,
         # which doesn't capture "process only these". Stash an inverted-
@@ -3874,6 +3901,37 @@ class TraceWindow(QMainWindow):
         self._pending_skip_workers_warning = True
         self._run_pipeline()
 
+    def _rerun_append_target(self) -> Optional[Path]:
+        """The existing measurements CSV a rerun's "Append" should merge into.
+
+        In-session: the CSV the last run wrote. After a restart (state restored
+        from a manifest): the CSV named after the restored run folder — either
+        "measurements_<run>.csv" or an append chain ending in "_<run>.csv".
+        Returns None when no such file exists in the output folder.
+        """
+        out_text = self.output_edit.text()
+        if not out_text:
+            return None
+        out_dir = Path(out_text)
+        if self._last_run_csv_name:
+            candidate = out_dir / self._last_run_csv_name
+            if candidate.is_file():
+                return candidate
+        if self._run_folder is not None:
+            run_id = self._run_folder.name
+            try:
+                matches = sorted(
+                    (p for p in out_dir.glob(f"measurements*_{run_id}.csv") if p.is_file()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                matches = []
+            if matches:
+                return matches[0]
+        legacy = out_dir / "measurements.csv"
+        return legacy if legacy.is_file() else None
+
     def _prompt_csv_branch(self):
         """Append-vs-new dialog. Returns "" (append), filename, or None (cancel)."""
         from datetime import datetime as _dt
@@ -3883,7 +3941,7 @@ class TraceWindow(QMainWindow):
         box.setWindowTitle("Rerun failed images")
         box.setText("Where should the new measurements go?")
         box.setInformativeText(
-            "Append: new rows are merged into measurements.csv alongside the existing rows.\n\n"
+            "Append: new rows are merged into the previous run's measurements CSV alongside its existing rows.\n\n"
             "New CSV: a separate measurements_rerun_<timestamp>.csv is written; the original is untouched."
         )
         btn_append = box.addButton("Append to existing CSV", QMessageBox.AcceptRole)
@@ -3893,7 +3951,7 @@ class TraceWindow(QMainWindow):
         box.exec_()
         clicked = box.clickedButton()
         if clicked is btn_append:
-            return ""  # signals "use the default measurements.csv name; merge via resume path"
+            return ""  # signals "merge into the previous run's CSV" (see _rerun_append_target)
         if clicked is btn_new:
             ts = _dt.now().strftime("%Y%m%d_%H%M%S")
             return f"measurements_rerun_{ts}.csv"
@@ -4037,6 +4095,7 @@ class TraceWindow(QMainWindow):
         # never inherits a rerun's overrides.
         rerun_skip_set = self._pending_rerun_skip_set
         csv_filename_override = self._pending_csv_filename_override
+        rerun_append_csv_name = self._pending_rerun_append_csv_name
         skip_workers_warning = self._pending_skip_workers_warning
         # No-quality-gates rerun overlay — applied to the worker kwargs
         # below without touching self.config / self._gate_override so the
@@ -4045,6 +4104,7 @@ class TraceWindow(QMainWindow):
         disable_garbage_filters = self._pending_disable_garbage_filters
         self._pending_rerun_skip_set = None
         self._pending_csv_filename_override = None
+        self._pending_rerun_append_csv_name = None
         self._pending_skip_workers_warning = False
         self._pending_gate_override = None
         self._pending_disable_garbage_filters = False
@@ -4332,6 +4392,20 @@ class TraceWindow(QMainWindow):
             run_config.boundary_polygon_filter_enabled = False
         run_gate_override = pending_gate_override if pending_gate_override is not None else self._gate_override
 
+        # Which CSV this run writes, and which existing CSV (if any) it folds in.
+        # Rerun-failed "Append": keep the previous run's filename and name the
+        # same file as append_from_csv, which the pipeline treats as an
+        # in-place merge. Otherwise the per-run name, plus the output-folder
+        # "Append to this CSV" choice when one was made.
+        if rerun_append_csv_name:
+            run_csv_filename = rerun_append_csv_name
+            run_append_from_csv = Path(self.output_edit.text()) / rerun_append_csv_name
+        else:
+            run_csv_filename = self._resolve_run_csv_filename()
+            run_append_from_csv = self._pending_append_csv
+        if not csv_filename_override and run_csv_filename:
+            self._last_run_csv_name = run_csv_filename
+
         self.worker = TraceWorker(
             kwargs=dict(
                 input_dir=Path(self.input_edit.text()),
@@ -4395,12 +4469,12 @@ class TraceWindow(QMainWindow):
                 # into a prior run's CSV at output-folder-selection time)
                 # this filename becomes "<prev_stem>_<new_run>.csv" so
                 # the combined output visibly ties both run IDs together.
-                csv_filename=self._resolve_run_csv_filename(),
+                csv_filename=run_csv_filename,
                 # Route the previously-chosen CSV into trace_folder's
                 # append-source slot so the merge step folds its rows
                 # into this run's output. One-shot: cleared just below
                 # so the choice doesn't leak into a subsequent Run.
-                append_from_csv=self._pending_append_csv,
+                append_from_csv=run_append_from_csv,
             )
         )
         # Consume the one-shot append target: whether the launch succeeds
